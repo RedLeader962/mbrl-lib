@@ -3,6 +3,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import abc
+import contextlib
 import pathlib
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
@@ -350,10 +351,61 @@ class Model(pl.LightningModule, abc.ABC):
     def __len__(self):
         return 1
 
+    # RLRP-824 (FR9): accepted ``mixed_precision`` values -> autocast dtype. Read from the model
+    # itself or from the wrapped ``self.model`` (``OneDTransitionRewardModel`` facade over an
+    # RLRC ``ms_model`` that exposes the Hydra knob ``ms_model.mixed_precision``).
+    _AUTOCAST_DTYPES = {
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+        "half": torch.float16,
+    }
+
+    def resolve_autocast_dtype(self) -> Optional[torch.dtype]:
+        """The ``torch.autocast`` dtype requested by ``mixed_precision``, or ``None`` (RLRP-824 FR9).
+
+        Looks up ``mixed_precision`` on ``self`` first, then on the wrapped ``self.model``;
+        ``None`` / ``False`` / ``"null"`` / ``"fp32"`` keep the exact (bit-exact) full-precision
+        path. Unknown values fail fast.
+        """
+        value = getattr(self, "mixed_precision", None)
+        if value is None:
+            value = getattr(getattr(self, "model", None), "mixed_precision", None)
+        if value is None or value is False:
+            return None
+        key = str(value).lower()
+        if key in ("", "none", "null", "false", "fp32", "float32"):
+            return None
+        if key not in self._AUTOCAST_DTYPES:
+            raise ValueError(
+                f"{type(self).__name__}: unsupported mixed_precision={value!r}; expected "
+                f"null | {sorted(set(self._AUTOCAST_DTYPES))}."
+            )
+        return self._AUTOCAST_DTYPES[key]
+
+    def _autocast_context(self):
+        """``torch.autocast`` over ``training_step`` / ``validation_step`` when ``mixed_precision``
+        is set; a no-op context otherwise (RLRP-824 FR9). Only the forward + loss run under
+        autocast; parameters, optimizer state and the backward stay in the model dtype. ``fp16``
+        runs WITHOUT a ``GradScaler`` (opt-in at the operator's risk, CUDA only)."""
+        dtype = self.resolve_autocast_dtype()
+        if dtype is None:
+            return contextlib.nullcontext()
+        device_type = torch.device(self.device).type
+        if dtype is torch.float16 and device_type != "cuda":
+            raise ValueError(
+                f"{type(self).__name__}: mixed_precision=fp16 needs a CUDA device "
+                f"(got {device_type}); use bf16 on CPU."
+            )
+        return torch.autocast(device_type=device_type, dtype=dtype)
+
     def training_step(self, batch: TransitionBatch, batch_idx: int):
-        loss, meta = self.loss(batch)
+        with self._autocast_context():
+            loss, meta = self.loss(batch)
         if isinstance(loss, tuple):
             loss = loss[0]
+        loss = loss.float() if loss.dtype in (torch.bfloat16, torch.float16) else loss
         if torch.isnan(loss) or torch.isinf(loss):
             print(f"Warning: train loss is {loss.item()}. Stopping training.")
             self.trainer.should_stop = True
@@ -362,9 +414,12 @@ class Model(pl.LightningModule, abc.ABC):
         return {**meta, "loss": loss}
 
     def validation_step(self, batch: TransitionBatch, batch_idx: int):
-        val_score, meta = self.eval_score(batch)
+        with self._autocast_context():
+            val_score, meta = self.eval_score(batch)
         if isinstance(val_score, tuple):
             val_score = val_score[0]
+        if val_score.dtype in (torch.bfloat16, torch.float16):
+            val_score = val_score.float()
         val_loss = val_score.mean()
         if torch.isnan(val_loss) or torch.isinf(val_loss):
             print(f"Warning: val loss is {val_loss.item()}.")

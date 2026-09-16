@@ -1125,8 +1125,9 @@ class OneDTransitionRewardModel(Model):
         obs_block = Do * H
         if width < obs_block or (width - obs_block) % max(Da, 1) != 0:
             steps_name = "history_len" if layout == "input" else "output_window_len"
+            layout_name = "INPUT/history layout" if layout == "input" else "OUTPUT/W-window layout"
             raise ValueError(
-                f"{who}: composed {layout.upper()} layout expected obs block "
+                f"{who}: composed {layout_name} expected obs block "
                 f"Do*{steps_name} = {Do}*{H} = {obs_block} (+ k*Da act tail, Da={Da}), "
                 f"but got last-axis width {width}. This usually means a tensor of the "
                 f"other composed layout (or a single-step prediction of width Do) "
