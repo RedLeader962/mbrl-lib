@@ -1088,29 +1088,60 @@ class OneDTransitionRewardModel(Model):
     # (all output denorm rerouted); it is retained only for the existing
     # input-layout round-trip tests and guarded by a fail-fast layout assert.
 
-    def _assert_input_obs_block(self, width: int, Do: int, H: int, Da: int, who: str) -> None:
-        """Fail-fast layout guard for the INPUT/history composed shims.
+    _COMPOSED_LAYOUTS = ("input", "output")
 
-        The obs block must be exactly ``Do * H`` wide and any trailing act block
-        a whole multiple of ``Da``.  Passing an OUTPUT/horizon-layout tensor
+    def _composed_obs_steps(self, layout: str) -> int:
+        """Number of obs blocks of a composed multistep tensor for ``layout``.
+
+        ``"input"`` -> ``history_len`` (``H``, the composed model input / history
+        window). ``"output"`` -> ``output_window_len`` (``W``, the composed model
+        OUTPUT / next-obs target window; RLRP-824). ``W == H`` for every model
+        family except the MS->MS forecast family on an asymmetric ``F > H``
+        window, so every legacy call site is bit-exact; models without an
+        ``output_window_len`` attribute fall back to ``history_len``.
+        """
+        if layout not in self._COMPOSED_LAYOUTS:
+            raise ValueError(
+                f"composed layout must be one of {self._COMPOSED_LAYOUTS}, got {layout!r}"
+            )
+        H = int(self.model.history_len)
+        if layout == "output":
+            return int(getattr(self.model, "output_window_len", H))
+        return H
+
+    def _assert_input_obs_block(
+        self, width: int, Do: int, H: int, Da: int, who: str, layout: str = "input"
+    ) -> None:
+        """Fail-fast layout guard for the composed shims.
+
+        The obs block must be exactly ``Do * H`` wide (``H`` being the number of
+        obs blocks of the requested ``layout``: ``history_len`` for an input,
+        ``output_window_len`` for an output -- RLRP-824) and any trailing act
+        block a whole multiple of ``Da``.  Passing an OUTPUT/horizon-layout tensor
         (e.g. an obs-only single-step prediction of width ``Do``) previously
         produced a cryptic ``reshape`` error deep in the sub-normalizer; this
         raises a clear, diagnosable ``ValueError`` instead.
         """
         obs_block = Do * H
         if width < obs_block or (width - obs_block) % max(Da, 1) != 0:
+            steps_name = "history_len" if layout == "input" else "output_window_len"
             raise ValueError(
-                f"{who}: composed INPUT/history layout expected obs block "
-                f"Do*history_len = {Do}*{H} = {obs_block} (+ k*Da act tail, Da={Da}), "
-                f"but got last-axis width {width}. This usually means an OUTPUT/"
-                f"horizon-layout tensor (e.g. a single-step prediction of width Do) "
-                f"was passed to an input-layout shim; route model outputs through "
-                f"``denormalize_predicted_obs`` / ``_denormalize_output`` instead."
+                f"{who}: composed {layout.upper()} layout expected obs block "
+                f"Do*{steps_name} = {Do}*{H} = {obs_block} (+ k*Da act tail, Da={Da}), "
+                f"but got last-axis width {width}. This usually means a tensor of the "
+                f"other composed layout (or a single-step prediction of width Do) "
+                f"was passed to this shim; route model outputs through "
+                f"``denormalize_predicted_obs`` / ``_denormalize_output`` instead, or "
+                f"pass the matching ``layout=`` argument."
             )
 
     # (Priority) ToDo: refactor _normalize_composed_obs to one_dim_tr_model_v2.py
     def _normalize_composed_obs(
-        self, composed_obs: torch.Tensor, strict_finite=None, space: str = "target"
+        self,
+        composed_obs: torch.Tensor,
+        strict_finite=None,
+        space: str = "target",
+        layout: str = "input",
     ) -> torch.Tensor:
         # ``strict_finite`` is an optional per-call override forwarded to the
         # block sub-normalizers (see ``Normalizer.normalize``). Pass ``False`` for
@@ -1123,14 +1154,20 @@ class OneDTransitionRewardModel(Model):
         # every other type resolves both to the same object. The default stays
         # ``'target'`` so the historical behaviour of this shim (always the
         # output facade) is preserved.
+        #
+        # ``layout`` (RLRP-824) selects the number of obs blocks: ``"input"``
+        # (default, ``history_len``) for a composed model input / history window,
+        # ``"output"`` (``output_window_len``) for a composed next-obs TARGET.
+        # Both coincide for every legacy config (bit-exact); they differ only
+        # for the MS->MS forecast family on an asymmetric ``F > H`` window.
         obs_sub = self._obs_sub_for(space)
         act_sub = self._act_sub_for(space)
         Do, Da = self._Do, self._Da
         if not self._is_multistep:
             return obs_sub.normalize(composed_obs, strict_finite=strict_finite)
-        H = self.model.history_len
+        H = self._composed_obs_steps(layout)
         self._assert_input_obs_block(
-            composed_obs.shape[-1], Do, H, Da, "_normalize_composed_obs"
+            composed_obs.shape[-1], Do, H, Da, "_normalize_composed_obs", layout=layout
         )
         leading = composed_obs.shape[:-1]
         obs_part = composed_obs[..., : Do * H]
@@ -1163,7 +1200,9 @@ class OneDTransitionRewardModel(Model):
         return act_sub.normalize(action, strict_finite=strict_finite)
 
     @deprecated(reason="DEPRECATED input-layout denorm shim (RLRP-684).")
-    def _denormalize_composed_obs(self, composed_obs_norm: torch.Tensor) -> torch.Tensor:
+    def _denormalize_composed_obs(
+        self, composed_obs_norm: torch.Tensor, layout: str = "input"
+    ) -> torch.Tensor:
         """DEPRECATED input-layout denorm shim (RLRP-684).
 
         No production call-site remains — all model-output denormalization was
@@ -1175,9 +1214,9 @@ class OneDTransitionRewardModel(Model):
         Do, Da = self._Do, self._Da
         if not self._is_multistep:
             return facade.obs_sub.denormalize(composed_obs_norm)
-        H = self.model.history_len
+        H = self._composed_obs_steps(layout)
         self._assert_input_obs_block(
-            composed_obs_norm.shape[-1], Do, H, Da, "_denormalize_composed_obs"
+            composed_obs_norm.shape[-1], Do, H, Da, "_denormalize_composed_obs", layout=layout
         )
         leading = composed_obs_norm.shape[:-1]
         obs_part = composed_obs_norm[..., : Do * H]
@@ -1217,8 +1256,10 @@ class OneDTransitionRewardModel(Model):
 
         if self.output_normalizer is not None:
             # Robust path: target lives in NORMALIZED space, keeping the full
-            # composed observation layout (obs block + act block) of next_obs.
-            next_obs_norm = self._normalize_composed_obs(next_obs_t)
+            # composed observation layout (obs block + act block) of next_obs
+            # (the OUTPUT window layout, RLRP-824; identical to the input
+            # layout for every legacy config).
+            next_obs_norm = self._normalize_composed_obs(next_obs_t, layout="output")
             if self.target_is_delta:
                 obs_baseline_norm = self._normalize_composed_obs(obs_t)
                 target_obs = next_obs_norm - obs_baseline_norm

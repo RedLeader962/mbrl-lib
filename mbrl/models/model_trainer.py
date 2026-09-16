@@ -6,7 +6,7 @@ import copy
 import logging
 import sys
 import warnings
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -550,10 +550,79 @@ class ModelTrainer:
             print()  # blank line after the summary
             self._model_summary_printed = True
 
-    def train(
+    def _bridge_transition_iterators(
         self,
         dataset_train: TransitionIterator,
-        dataset_val: Optional[TransitionIterator] = None,
+        dataset_val: Optional[TransitionIterator],
+        evaluate: bool,
+    ) -> Tuple[DataLoader, Optional[DataLoader]]:
+        """Wrap legacy ``TransitionIterator``s into Lightning ``DataLoader``s.
+
+        The historical body of :meth:`train` (byte-identical behaviour): the
+        ``_IteratorDataset`` iterable bridge with the ``mbrl_lib.dataloader``
+        knobs, the unshardability guard (``num_workers <= 1``) and the forced
+        ``persistent_workers``. Hoisted into a helper by RLRP-824 so that a
+        ready ``DataLoader`` can bypass it (see :meth:`train`).
+        """
+        # Bridge TransitionIterator to Lightning DataLoader.
+        # F-C2 (stage-1 follow-up): resolve DataLoader knobs with the
+        # legacy defaults preserved bit-exact when the flags are left
+        # at their defaults. ``pin_memory`` auto-downgrades on any
+        # non-CUDA device (CPU / MPS) so a cfg flag accidentally left
+        # on does not crash or warn on those runners.
+        _num_workers = self._dataloader_num_workers
+        _pin_memory = self._dataloader_pin_memory and self.model.device.type == "cuda"
+
+        # RLRP-775 action A12 -- hazard H1: `_IteratorDataset` is unshardable
+        # (see its docstring), so `num_workers >= 2` duplicates the epoch. Refuse
+        # it at the seam where the intent is expressed, with an actionable message,
+        # rather than letting the run silently train on N copies of every batch.
+        if _num_workers > 1:
+            raise ValueError(
+                f"Unsupported `mbrl_lib.dataloader.num_workers={_num_workers}`: the "
+                "`TransitionIterator` -> `IterableDataset` bridge is not shardable, "
+                "so each worker would replay the full epoch. Use 0 (in-process, the "
+                "benchmarked-fastest default) or 1 (RLRP-775 action A12); "
+                "`num_workers >= 2` is legal on the map-style lazy window DataLoader "
+                "path only (`pipeline.data_manager: dataloader`, RLRP-824)."
+            )
+
+        _dl_kwargs = {
+            "batch_size": None,
+            "num_workers": _num_workers,
+            "pin_memory": _pin_memory,
+        }
+        if _num_workers > 0:
+            # ``persistent_workers`` / ``prefetch_factor`` are only
+            # valid when ``num_workers > 0``; PyTorch raises otherwise.
+            #
+            # RLRP-775 action A12 -- hazard H2: a NON-persistent worker is re-forked
+            # every epoch from the parent's pre-iteration state, which freezes the
+            # per-epoch reshuffle (the same batch order forever) on top of paying the
+            # respawn cost. `persistent_workers` is therefore FORCED whenever workers
+            # are used; the cfg flag can no longer select the broken combination.
+            _dl_kwargs["persistent_workers"] = True
+            if not self._dataloader_persistent_workers:
+                warnings.warn(
+                    "Forcing `persistent_workers=True` because "
+                    f"`num_workers={_num_workers} > 0`: non-persistent workers freeze "
+                    "the per-epoch reshuffle of the underlying `TransitionIterator` "
+                    "(RLRP-775 action A12).",
+                    RuntimeWarning,
+                )
+            if self._dataloader_prefetch_factor is not None:
+                _dl_kwargs["prefetch_factor"] = self._dataloader_prefetch_factor
+        train_loader = DataLoader(_IteratorDataset(dataset_train), **_dl_kwargs)
+        val_loader = None
+        if evaluate:
+            eval_dataset = dataset_train if dataset_val is None else dataset_val
+            val_loader = DataLoader(_IteratorDataset(eval_dataset), **_dl_kwargs)
+        return train_loader, val_loader
+
+    def train(
+        self,
+        dataset_train: Union[TransitionIterator, DataLoader],
+        dataset_val: Optional[Union[TransitionIterator, DataLoader]] = None,
         num_epochs: Optional[int] = None,
         patience: Optional[int] = None,
         patience_warmup_epochs: int = 0,
@@ -577,10 +646,16 @@ class ModelTrainer:
         the model with the best loss over training data.
 
         Args:
-            dataset_train (:class:`mbrl.util.TransitionIterator`): the iterator
-                to use for the training data.
-            dataset_val (:class:`mbrl.util.TransitionIterator`, optional):
-                an iterator to use for the validation data.
+            dataset_train (:class:`mbrl.util.TransitionIterator` or
+                :class:`torch.utils.data.DataLoader`): the iterator to use for
+                the training data. A ready ``DataLoader`` (RLRP-824: the lazy
+                window ``MultistepWindowDataset`` path, a map-style dataset that
+                yields ``TransitionBatch``es) is handed to Lightning AS-IS -- no
+                ``_IteratorDataset`` bridge, no ``num_workers`` clamp -- since a
+                map-style dataset with a ``batch_sampler`` is shardable.
+            dataset_val (:class:`mbrl.util.TransitionIterator` or
+                :class:`torch.utils.data.DataLoader`, optional): an iterator /
+                loader to use for the validation data.
             num_epochs (int, optional): if provided, the maximum number of
                 epochs to train for. Default is ``None``, which indicates
                 there is no limit.
@@ -638,57 +713,27 @@ class ModelTrainer:
         # its validation loop, and creating a new Trainer does not restore it.
         self.model.train()
 
-        # Bridge TransitionIterator to Lightning DataLoader.
-        # F-C2 (stage-1 follow-up): resolve DataLoader knobs with the
-        # legacy defaults preserved bit-exact when the flags are left
-        # at their defaults. ``pin_memory`` auto-downgrades on any
-        # non-CUDA device (CPU / MPS) so a cfg flag accidentally left
-        # on does not crash or warn on those runners.
-        _num_workers = self._dataloader_num_workers
-        _pin_memory = self._dataloader_pin_memory and self.model.device.type == "cuda"
-
-        # RLRP-775 action A12 -- hazard H1: `_IteratorDataset` is unshardable
-        # (see its docstring), so `num_workers >= 2` duplicates the epoch. Refuse
-        # it at the seam where the intent is expressed, with an actionable message,
-        # rather than letting the run silently train on N copies of every batch.
-        if _num_workers > 1:
-            raise ValueError(
-                f"Unsupported `mbrl_lib.dataloader.num_workers={_num_workers}`: the "
-                "`TransitionIterator` -> `IterableDataset` bridge is not shardable, "
-                "so each worker would replay the full epoch. Use 0 (in-process, the "
-                "benchmarked-fastest default) or 1 (RLRP-775 action A12)."
-            )
-
-        _dl_kwargs = {
-            "batch_size": None,
-            "num_workers": _num_workers,
-            "pin_memory": _pin_memory,
-        }
-        if _num_workers > 0:
-            # ``persistent_workers`` / ``prefetch_factor`` are only
-            # valid when ``num_workers > 0``; PyTorch raises otherwise.
-            #
-            # RLRP-775 action A12 -- hazard H2: a NON-persistent worker is re-forked
-            # every epoch from the parent's pre-iteration state, which freezes the
-            # per-epoch reshuffle (the same batch order forever) on top of paying the
-            # respawn cost. `persistent_workers` is therefore FORCED whenever workers
-            # are used; the cfg flag can no longer select the broken combination.
-            _dl_kwargs["persistent_workers"] = True
-            if not self._dataloader_persistent_workers:
-                warnings.warn(
-                    "Forcing `persistent_workers=True` because "
-                    f"`num_workers={_num_workers} > 0`: non-persistent workers freeze "
-                    "the per-epoch reshuffle of the underlying `TransitionIterator` "
-                    "(RLRP-775 action A12).",
-                    RuntimeWarning,
+        if isinstance(dataset_train, DataLoader):
+            # RLRP-824 (plan KD4): a ready ``DataLoader`` bypasses the
+            # ``TransitionIterator`` -> ``_IteratorDataset`` bridge entirely; its
+            # own ``num_workers`` / ``pin_memory`` / ``persistent_workers`` are
+            # authoritative (the shardability hazard of the iterable bridge does
+            # not apply to a map-style dataset). The validation loader must be a
+            # ``DataLoader`` too (or ``None`` -> evaluate on the training loader).
+            if dataset_val is not None and not isinstance(dataset_val, DataLoader):
+                raise TypeError(
+                    "ModelTrainer.train(): when `dataset_train` is a DataLoader, "
+                    "`dataset_val` must be a DataLoader or None, got "
+                    f"{type(dataset_val).__name__}"
                 )
-            if self._dataloader_prefetch_factor is not None:
-                _dl_kwargs["prefetch_factor"] = self._dataloader_prefetch_factor
-        train_loader = DataLoader(_IteratorDataset(dataset_train), **_dl_kwargs)
-        val_loader = None
-        if evaluate:
-            eval_dataset = dataset_train if dataset_val is None else dataset_val
-            val_loader = DataLoader(_IteratorDataset(eval_dataset), **_dl_kwargs)
+            train_loader = dataset_train
+            val_loader = None
+            if evaluate:
+                val_loader = dataset_train if dataset_val is None else dataset_val
+        else:
+            train_loader, val_loader = self._bridge_transition_iterators(
+                dataset_train, dataset_val, evaluate
+            )
 
         # Lightning Callbacks
         callbacks = []
