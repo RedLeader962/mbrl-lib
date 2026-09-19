@@ -80,6 +80,29 @@ import torch
 import torch.compiler
 import torch.nn
 
+# RLRP-786 (RLRC ``perf_RLRP-786_cuda_graph_train_step_plan_20260919.md``, ``performance_mode``):
+# process-wide switch of the ``if not torch.isfinite(result).all()`` DEV guards of
+# ``ZScoreNormalizer`` / ``SoftWinsorizedNormalizer`` ``normalize`` / ``denormalize``. The guard is a
+# host<->device synchronisation at EVERY call (illegal while a ``torch.cuda.CUDAGraph`` is being
+# recorded, and one sync per normalizer call in eager). ``True`` (default) keeps today's behaviour
+# (``dev``); ``False`` (``fast``) skips the guard: the affine result is returned as computed. Values
+# are identical on finite data (the guard only clamps / raises on NON-finite results); the
+# ``strict_finite`` raise is therefore also disabled under ``fast`` -- the caller's own NaN stop
+# (RLRC ``training_step`` ``isnan(loss)``) remains. Driven by the RLRC MTM-Pro
+# ``set_performance_mode``.
+_FINITE_GUARD_ENABLED: bool = True
+
+
+def set_finite_guard_enabled(enabled: bool) -> None:
+    """Enable (``dev``) / disable (``fast``) the synchronising non-finite guard of the normalizers."""
+    global _FINITE_GUARD_ENABLED
+    _FINITE_GUARD_ENABLED = bool(enabled)
+
+
+def is_finite_guard_enabled() -> bool:
+    return _FINITE_GUARD_ENABLED
+
+
 # Type aliases for the per-`feature_dim` configuration API of
 # :class:`SoftWinsorizedNormalizer` (see its docstring for details).
 WinsorPercentileConfig = Union[float, Mapping[str, float], Sequence[float]]
@@ -534,7 +557,7 @@ class ZScoreNormalizer(Normalizer):
         result = (val.to(compute_dtype) - self._mean.to(compute_dtype)) / self._std.to(
             compute_dtype
         )
-        if not torch.isfinite(result).all():
+        if _FINITE_GUARD_ENABLED and not torch.isfinite(result).all():
             non_finite_count = (~torch.isfinite(result)).sum().item()
             if _strict_finite:
                 raise ValueError(
@@ -587,7 +610,7 @@ class ZScoreNormalizer(Normalizer):
         result = self._std.to(compute_dtype) * val.to(compute_dtype) + self._mean.to(
             compute_dtype
         )
-        if not torch.isfinite(result).all():
+        if _FINITE_GUARD_ENABLED and not torch.isfinite(result).all():
             non_finite_count = (~torch.isfinite(result)).sum().item()
             warnings.warn(
                 f"ZScoreNormalizer produced {non_finite_count} non-finite values. "
@@ -1325,7 +1348,7 @@ class SoftWinsorizedNormalizer(Normalizer):
             val.to(compute_dtype) - self.winsorized_mean.to(compute_dtype)
         ) / self.winsorized_std.to(compute_dtype)
 
-        if not torch.isfinite(z).all():
+        if _FINITE_GUARD_ENABLED and not torch.isfinite(z).all():
             non_finite_count = (~torch.isfinite(z)).sum().item()
             if _strict_finite:
                 raise ValueError(
@@ -1399,7 +1422,7 @@ class SoftWinsorizedNormalizer(Normalizer):
             compute_dtype
         )
 
-        if not torch.isfinite(result).all():
+        if _FINITE_GUARD_ENABLED and not torch.isfinite(result).all():
             non_finite_count = (~torch.isfinite(result)).sum().item()
             warnings.warn(
                 f"SoftWinsorizedNormalizer produced {non_finite_count} non-finite values. "
