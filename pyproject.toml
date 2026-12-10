@@ -77,8 +77,10 @@ version = {attr = "mbrl.__version__"}
 
 [tool.setuptools.packages.find]
 where = [
-    ".",
-    "mbrl"
+    "."
+]
+include = [
+    "mbrl*"
 ]
 exclude = [
     "tests",
