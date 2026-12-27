@@ -30,7 +30,7 @@ class FreezeDmcontrol(Freeze):
 
     def __init__(self, env: gym.wrappers.TimeLimit):
         self._env = env
-        self.dmc_env = self._env.unwrapped.gym_env.unwrapped.env._env
+        self.dmc_env = self._env.unwrapped._env
         self._init_state: np.ndarray = None
         self._elapsed_steps = 0
         self._step_count = 0
@@ -40,7 +40,7 @@ class FreezeDmcontrol(Freeze):
 
     def __enter__(self):
         self._init_state = self.dmc_env.physics.get_state().copy()
-        self._elapsed_steps = self._env.unwrapped.gym_env._elapsed_steps
+        self._elapsed_steps = self._env._elapsed_steps
         self._step_count = self.dmc_env._step_count
 
     def __exit__(self, *_args):
@@ -63,7 +63,6 @@ class DmcontrolEnvHandler(EnvHandler):
     def make_env_from_str(env_name: str) -> gym.Env:
         domain, task = env_name.split("___")[1].split("--")
         env = dmc2gym.make(domain_name=domain, task_name=task)
-        env = gym.make("GymV26Environment-v0", env=env)
         return env
 
     @staticmethod
@@ -82,9 +81,9 @@ class DmcontrolEnvHandler(EnvHandler):
             (position and velocity), and the number of elapsed steps so far.
 
         """
-        state = env.unwrapped.gym_env.unwrapped.env._env.physics.get_state().copy()
-        elapsed_steps = env.unwrapped.gym_env._elapsed_steps
-        step_count = env.unwrapped.gym_env.unwrapped.env._env._step_count
+        state = env.unwrapped._env.physics.get_state().copy()
+        elapsed_steps = env._elapsed_steps
+        step_count = env.unwrapped._env._step_count
         return state, elapsed_steps, step_count
 
     @staticmethod
@@ -97,7 +96,7 @@ class DmcontrolEnvHandler(EnvHandler):
             state (tuple): see :func:`get_current_state` for a description.
             env (:class:`gym.wrappers.TimeLimit`): the environment.
         """
-        with env.unwrapped.gym_env.unwrapped.env._env.physics.reset_context():
-            env.unwrapped.gym_env.unwrapped.env._env.physics.set_state(state[0])
+        with env.unwrapped._env.physics.reset_context():
+            env.unwrapped._env.physics.set_state(state[0])
             env._elapsed_steps = state[1]
-            env.unwrapped.gym_env.unwrapped.env._env._step_count = state[2]
+            env.unwrapped._env._step_count = state[2]

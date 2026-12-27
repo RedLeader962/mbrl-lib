@@ -31,3 +31,4 @@ wheels/
 .installed.cfg
 *.egg
 MANIFEST
+/MUJOCO_LOG.TXT

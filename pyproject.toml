@@ -66,6 +66,7 @@ dev = [
     "importlib_metadata<5",
     "pre-commit>=2.7.1",
     "gymnasium[mujoco]>=0.26.3",
+    "dm_control",
     "pybullet",
 ]
 

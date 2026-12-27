@@ -228,7 +228,7 @@ class OneDTransitionRewardModel(Model):
         obs_process_fn: Optional[mbrl.types.ObsProcessFnType] = None,
         no_delta_list: Optional[List[int]] = None,
         num_elites: Optional[int] = None,
-        normalizer_type: str = "winsorized",
+        normalizer_type: str = "standard",
         obs_dim: Optional[int] = None,
         act_dim: Optional[int] = None,
         normalizer_kwargs: Optional[Dict[str, Any]] = None,

@@ -54,7 +54,6 @@ def _legacy_make_env(
         domain, task = cfg.overrides.env.split("___")[1].split("--")
         term_fn, reward_fn = _get_term_and_reward_fn(cfg)
         env = dmc2gym.make(domain_name=domain, task_name=task)
-        env = gym.make("GymV26Environment-v0", env=env)
     elif "pybulletgym__" in cfg.overrides.env:
         import gym as g
         import pybulletgym  # noqa: F401

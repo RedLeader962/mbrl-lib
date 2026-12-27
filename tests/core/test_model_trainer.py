@@ -10,6 +10,7 @@ These tests verify that:
 - The bootstrap toggle is safely restored even when validation doesn't
   complete cleanly.
 """
+import pytest
 import torch
 import torch.nn as nn
 
@@ -556,3 +557,97 @@ class TestRLRP736WarmupAwareEarlyStopping:
         # best_score untouched (still +inf init) because both checks were warmup.
         assert not torch.isfinite(warm.best_score)
         assert warm.wait_count == 0
+
+
+# ------------------------------------------------------------------ #
+#  Model device after training
+# ------------------------------------------------------------------ #
+_ACCELERATOR_DEVICES = [
+    pytest.param(
+        "cuda:0",
+        marks=pytest.mark.skipif(
+            not torch.cuda.is_available(), reason="CUDA is not available"
+        ),
+    ),
+    pytest.param(
+        "mps",
+        marks=pytest.mark.skipif(
+            not torch.backends.mps.is_available(), reason="MPS is not available"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device", _ACCELERATOR_DEVICES)
+class TestModelDeviceAfterTraining:
+    """Lightning moves the model to the CPU when ``fit()`` ends, ``train()`` must undo it."""
+
+    @staticmethod
+    def _make_trainer(device, compiled=False):
+        model = mbrl.models.GaussianMLP(
+            in_size=_OBS_DIM + _ACT_DIM,
+            out_size=_OBS_DIM,
+            device=device,
+            num_layers=2,
+            ensemble_size=2,
+            hid_size=8,
+        )
+        wrapper = mbrl.models.OneDTransitionRewardModel(
+            model, target_is_delta=False, normalize=True, learned_rewards=False
+        )
+        wrapper.update_normalizer(_make_dataset(10).transitions)
+        if compiled:
+            # Only the compiled wrapper matters here. The "eager" backend skips the kernel
+            # generation, which fails on the Jetson (torch and triton versions mismatch).
+            wrapper = torch.compile(wrapper, backend="eager")
+        return mbrl.models.ModelTrainer(wrapper), wrapper, model
+
+    @staticmethod
+    def _assert_on_device(wrapper, model, device):
+        expected_type = torch.device(device).type
+        assert wrapper.device.type == expected_type
+        assert model.device.type == expected_type
+        assert {p.device.type for p in wrapper.parameters()} == {expected_type}
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    @pytest.mark.parametrize("evaluate", [False, True])
+    def test_train_keeps_model_device(self, device, evaluate, compiled):
+        trainer, wrapper, model = self._make_trainer(device, compiled)
+
+        # The second call also checks that the optimizer state follows the model
+        for _ in range(2):
+            trainer.train(
+                _make_bootstrap_dataset(10),
+                dataset_val=_make_bootstrap_dataset(10) if evaluate else None,
+                num_epochs=2,
+                evaluate=evaluate,
+                silent=True,
+            )
+            self._assert_on_device(wrapper, model, device)
+
+    def test_sample_after_train_with_generator_on_model_device(self, device):
+        trainer, wrapper, _ = self._make_trainer(device)
+        rng = torch.Generator(device=device)
+
+        trainer.train(_make_bootstrap_dataset(10), num_epochs=1, silent=True)
+
+        obs = torch.zeros(4, _OBS_DIM, device=device)
+        act = torch.zeros(4, _ACT_DIM, device=device)
+        model_state = wrapper.reset(obs, rng=rng)
+        next_obs, *_ = wrapper.sample(act, model_state, rng=rng)
+        assert next_obs.device.type == torch.device(device).type
+
+    def test_model_device_restored_when_training_fails(self, device):
+        trainer, wrapper, model = self._make_trainer(device)
+
+        def _failing_callback(*_args):
+            raise RuntimeError("callback failure")
+
+        with pytest.raises(RuntimeError, match="callback failure"):
+            trainer.train(
+                _make_bootstrap_dataset(10),
+                num_epochs=1,
+                batch_callback=_failing_callback,
+                silent=True,
+            )
+        self._assert_on_device(wrapper, model, device)

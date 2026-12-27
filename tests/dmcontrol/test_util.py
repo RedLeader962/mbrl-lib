@@ -72,3 +72,26 @@ def test_get_and_set_state():
 def test_transfer_state():
     _transfer_state("dmcontrol___walker--walk")
     _transfer_state("dmcontrol___ball_in_cup--catch")
+
+
+@pytest.mark.parametrize(
+    "env_name", ["dmcontrol___walker--walk", "dmcontrol___ball_in_cup--catch"]
+)
+def test_set_env_state_restores_physics_and_step_counters(env_name):
+    """ Test that a restored state brings back the physics and both step counters """
+    handler = create_handler_from_str(env_name)
+    env = handler.make_env_from_str(env_name)
+    env.reset(seed=0)
+    for _ in range(3):
+        env.step(env.action_space.sample())
+    physics_state, elapsed_steps, step_count = handler.get_current_state(env)
+    assert elapsed_steps == 3
+    for _ in range(5):
+        env.step(env.action_space.sample())
+
+    handler.set_env_state((physics_state, elapsed_steps, step_count), env)
+
+    restored_physics, restored_elapsed, restored_count = handler.get_current_state(env)
+    np.testing.assert_array_equal(restored_physics, physics_state)
+    assert restored_elapsed == elapsed_steps
+    assert restored_count == step_count

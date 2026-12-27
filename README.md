@@ -108,7 +108,7 @@ Without any modifications, our provided `main.py` can be used to launch experime
 
 You can test your Mujoco and PyBullet installations by running
 
-    python -m pytest tests/mujoco
+    python -m pytest tests/mujoco_envs
     python -m pytest tests/pybullet
 
 To specify the environment to use for `main.py`, there are two possibilities:

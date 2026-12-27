@@ -35,9 +35,14 @@ _SILENT = True
 _DEBUG_MODE = False
 
 SEED = 12345
-torch.manual_seed(SEED)
-np.random.seed(SEED)
-random.seed(SEED)
+
+
+# Seeding at import time only would make each result depend on the tests that ran before
+@pytest.fixture(autouse=True)
+def _seed_global_rngs():
+    torch.manual_seed(SEED)
+    np.random.seed(SEED)
+    random.seed(SEED)
 
 
 # A point mass starts at 1.0 and needs to go back to 0.0
@@ -268,7 +273,7 @@ def test_pets_icem_gaussian_mlp_ensemble():
 def test_pets_icem_basic_ensemble_deterministic_mlp():
     _check_pets_icem("basic_ensemble")
 
-@pytest.mark.flaky(reruns=5, reruns_delay=60)
+
 def test_mbpo():
     with open(_REPO_DIR / _CONF_DIR / "algorithm" / "mbpo.yaml", "r") as f:
         algorithm_cfg = yaml.safe_load(f)
@@ -287,7 +292,8 @@ def test_mbpo():
             "term_fn": "no_termination",
             "epoch_length": _TRIAL_LEN,
             "freq_train_model": _TRIAL_LEN // 4,
-            "patience": 5,
+            # A lower patience under-trains the model, which makes the result seed-dependent
+            "patience": 25,
             "model_lr": 1e-3,
             "model_wd": 5e-5,
             "model_batch_size": 256,

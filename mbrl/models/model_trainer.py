@@ -789,6 +789,7 @@ class ModelTrainer:
             _pl_logger = logging.getLogger("pytorch_lightning")
             _prev_level = _pl_logger.level
             _pl_logger.setLevel(logging.WARNING)
+            _model_device = self.model.device
             try:
                 trainer = pl.Trainer(
                     max_epochs=max_epochs,
@@ -813,6 +814,9 @@ class ModelTrainer:
                 trainer.fit(self.model, train_loader, val_loader)
             finally:
                 _pl_logger.setLevel(_prev_level)
+                # Lightning moves the model to the CPU when ``fit()`` ends. A compiled
+                # model is unwrapped because only ``LightningModule.to()`` updates ``device``.
+                getattr(self.model, "_orig_mod", self.model).to(_model_device)
 
         # Restore best weights and select elite models
         if evaluate:

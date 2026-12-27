@@ -39,7 +39,7 @@ class PlanetVisualizer:
         pathlib.Path.mkdir(self.vis_dir, exist_ok=True)
 
         domain, task = env_name.split("___")[1].split("--")
-        env = dmc2gym.make(
+        self.env = dmc2gym.make(
             domain,
             task,
             seed=0,
@@ -49,7 +49,6 @@ class PlanetVisualizer:
             from_pixels=True,
             frame_skip=4,
         )
-        self.env = gym.make("GymV26Environment-v0", env=env)
 
         self.model = mbrl.models.PlaNetModel(
             (3, 64, 64),
