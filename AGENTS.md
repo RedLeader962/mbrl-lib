@@ -11,9 +11,6 @@ and the TorchRL replay buffer, PyTorch-Lightning and the latest hydra versions.
 - `mbrl/` contains repository source code.
 - `tests/` contains tests files.
 - `exp/` contains runtime produced data such as experimental log, plot and trained model.
-- `.junie/plans/` contains the plans and `.junie/ai_artifact/reports/` the reports. Older
-  references to `.junie/active_plans/`, `.junie/ai_artifact/plans/` or
-  `.junie/ai_ignored/archive_plans/` now mean `.junie/plans/`; the file names did not change.
 
 ## Terminology
 
@@ -26,13 +23,6 @@ and the TorchRL replay buffer, PyTorch-Lightning and the latest hydra versions.
 - Bleeding edge: `dev`
 - Release: `main`
 - Pre-release: `beta`
-- Create a branch only when the user asks for one. Branch from the bleeding-edge branch.
-- Name a branch `<type>-<short-description>-<ISSUE-ID>`, where `<type>` is a Conventional Commits
-  type, e.g. `feat-modernize-mbrl-lib-RLRP-510`.
-- Never commit to a release, pre-release or bleeding-edge branch; send changes there through a
-  pull request.
-- Commit only when the user asks. Use a Conventional Commits message with `[ISSUE-ID]` in the
-  subject.
 
 ## YouTrack
 
@@ -40,14 +30,15 @@ and the TorchRL replay buffer, PyTorch-Lightning and the latest hydra versions.
 - Execution-start state: `In Progress`
 - Review state: `To Review`
 
-Use these state names exactly and verify that they are permitted by the YouTrack field schema.
-
 ## How to run tests
+
+Run the tests from the RLRC repository root in its DNA `develop` service. The `mbrl-lib`
+submodule is mounted at `$DN_PROJECT_PATH/utilities/mbrl-lib` inside the container.
 
 ```shell
 # Core and algorithm tests
-python -m pytest tests/core
-python -m pytest tests/algorithms
+dna exec -- bash -c 'cd $DN_PROJECT_PATH/utilities/mbrl-lib && python -m pytest --rootdir $DN_PROJECT_PATH/utilities/mbrl-lib/tests $DN_PROJECT_PATH/utilities/mbrl-lib/tests/core'
+dna exec -- bash -c 'cd $DN_PROJECT_PATH/utilities/mbrl-lib && python -m pytest --rootdir $DN_PROJECT_PATH/utilities/mbrl-lib/tests $DN_PROJECT_PATH/utilities/mbrl-lib/tests/algorithms'
 # One test file
-python -m pytest -v tests/core/test_<module>.py
+dna exec -- bash -c 'cd $DN_PROJECT_PATH/utilities/mbrl-lib && python -m pytest -v --rootdir $DN_PROJECT_PATH/utilities/mbrl-lib/tests $DN_PROJECT_PATH/utilities/mbrl-lib/tests/core/test_<module>.py'
 ```
